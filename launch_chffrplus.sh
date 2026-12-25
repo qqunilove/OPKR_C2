@@ -10,20 +10,30 @@ DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null && pwd )"
 
 function two_init {
 
+  # 기기 판별: 러프러는 /proc/cmdline에 letv가 있음
+  if grep -q "letv" /proc/cmdline; then
+    IS_ONEPLUS=0
+  else
+    IS_ONEPLUS=1
+    if [ ! -f /ONEPLUS ]; then
+      mount -o remount,rw /system
+      sed -i -e 's#/dev/input/event1#/dev/input/event2#g' ~/.bash_profile
+      touch /ONEPLUS
+      mount -o remount,r /system
+    fi
+    # NEOS 버전 표기를 맞춰 자동 업데이트 방지
+    if [ "$(cat /VERSION)" != "$REQUIRED_NEOS_VERSION" ]; then
+      mount -o remount,rw /system
+      echo -n "$REQUIRED_NEOS_VERSION" > /VERSION
+      mount -o remount,r /system
+    fi
+  fi
+
   # set IO scheduler
   setprop sys.io.scheduler noop
   for f in /sys/block/*/queue/scheduler; do
     echo noop > $f
   done
-
-  # *** shield cores 2-3 ***
-
-  # TODO: should we enable this?
-  # offline cores 2-3 to force recurring timers onto the other cores
-  #echo 0 > /sys/devices/system/cpu/cpu2/online
-  #echo 0 > /sys/devices/system/cpu/cpu3/online
-  #echo 1 > /sys/devices/system/cpu/cpu2/online
-  #echo 1 > /sys/devices/system/cpu/cpu3/online
 
   # android gets two cores
   echo 0-1 > /dev/cpuset/background/cpus
@@ -35,40 +45,35 @@ function two_init {
   # openpilot gets all the cores
   echo 0-3 > /dev/cpuset/app/cpus
 
-  # mask off 2-3 from RPS and XPS - Receive/Transmit Packet Steering
+  # mask off 2-3 from RPS and XPS
   echo 3 | tee  /sys/class/net/*/queues/*/rps_cpus
   echo 3 | tee  /sys/class/net/*/queues/*/xps_cpus
 
-  # *** set up governors ***
-
-  # +50mW offroad, +500mW onroad for 30% more RAM bandwidth
-  echo "performance" > /sys/class/devfreq/soc:qcom,cpubw/governor
+  # governors
   echo 1056000 > /sys/class/devfreq/soc:qcom,m4m/max_freq
-  echo "performance" > /sys/class/devfreq/soc:qcom,m4m/governor
+  if [ $IS_ONEPLUS == 0 ]; then
+    echo "performance" > /sys/class/devfreq/soc:qcom,cpubw/governor
+    echo "performance" > /sys/class/devfreq/soc:qcom,m4m/governor
+    echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor
+    echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu2/governor
+    echo "performance" > /sys/class/devfreq/b00000.qcom,kgsl-3d0/governor
+  fi
 
-  # unclear if these help, but they don't seem to hurt
-  echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu0/governor
-  echo "performance" > /sys/class/devfreq/soc:qcom,memlat-cpu2/governor
-
-  # GPU
-  echo "performance" > /sys/class/devfreq/b00000.qcom,kgsl-3d0/governor
-
-  # /sys/class/devfreq/soc:qcom,mincpubw is the only one left at "powersave"
-  # it seems to gain nothing but a wasted 500mW
-
-  # *** set up IRQ affinities ***
-
-  # Collect RIL and other possibly long-running I/O interrupts onto CPU 1
-  echo 1 > /proc/irq/78/smp_affinity_list # qcom,smd-modem (LTE radio)
-  echo 1 > /proc/irq/33/smp_affinity_list # ufshcd (flash storage)
-  echo 1 > /proc/irq/35/smp_affinity_list # wifi (wlan_pci)
+  # IRQ affinities
+  echo 1 > /proc/irq/78/smp_affinity_list # LTE radio
+  echo 1 > /proc/irq/33/smp_affinity_list # flash storage
+  echo 1 > /proc/irq/35/smp_affinity_list # wifi
   echo 1 > /proc/irq/6/smp_affinity_list  # MDSS
 
   # USB traffic needs realtime handling on cpu 3
   [ -d "/proc/irq/733" ] && echo 3 > /proc/irq/733/smp_affinity_list
 
   # GPU and camera get cpu 2
-  CAM_IRQS="177 178 179 180 181 182 183 184 185 186 192"
+  if [ $IS_ONEPLUS == 1 ]; then
+    CAM_IRQS="177 178 179 180 181 182 183 192"
+  else
+    CAM_IRQS="177 178 179 180 181 182 183 184 185 186 192"
+  fi
   for irq in $CAM_IRQS; do
     echo 2 > /proc/irq/$irq/smp_affinity_list
   done
@@ -79,8 +84,10 @@ function two_init {
     chrt -f -p 52 $pid
   done
 
-  # the flippening!
-  LD_LIBRARY_PATH="" content insert --uri content://settings/system --bind name:s:user_rotation --bind value:i:1
+  # the flippening! (러프러만)
+  if [ $IS_ONEPLUS == 0 ]; then
+    LD_LIBRARY_PATH="" content insert --uri content://settings/system --bind name:s:user_rotation --bind value:i:1
+  fi
 
   # disable bluetooth
   service call bluetooth_manager 8
@@ -88,8 +95,17 @@ function two_init {
   # wifi scan
   wpa_cli IFNAME=wlan0 SCAN
 
-  # Check for NEOS update
-  if [ $(< /VERSION) != "$REQUIRED_NEOS_VERSION" ]; then
+  # OP3T 자이로 방향 오류 1회 보정
+  if [ $IS_ONEPLUS == 1 ] && [ ! -f "/persist/comma/op3t-sns-reg-backup" ]; then
+    echo "Performing OP3T sensor registry reset"
+    mv /persist/sensors/sns.reg /persist/comma/op3t-sns-reg-backup &&
+      rm -f /persist/sensors/sensors_settings /persist/sensors/error_log /persist/sensors/gyro_sensitity_cal &&
+      echo "restart" > /sys/kernel/debug/msm_subsys/slpi &&
+      sleep 5
+  fi
+
+  # Check for NEOS update (러프러만)
+  if [ $IS_ONEPLUS == 0 ] && [ $(< /VERSION) != "$REQUIRED_NEOS_VERSION" ]; then
     echo "Installing NEOS update"
     NEOS_PY="$DIR/selfdrive/hardware/eon/neos.py"
     MANIFEST="$DIR/selfdrive/hardware/eon/neos.json"
